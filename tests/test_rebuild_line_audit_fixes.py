@@ -537,7 +537,7 @@ class LineAuditFixes(unittest.TestCase):
         DummyAgent.config = {"phase4": {"enabled": True, "memory_db": "nested/ok.db",
                                         "autonomy": {"enabled": True}}}
         sidecar = Phase4Sidecar(DummyAgent())
-        self.assertTrue(Path(sidecar._memory().db_path).is_relative_to(self.root))
+        self.assertTrue(Path(sidecar._memory().db_path).resolve().is_relative_to(self.root.resolve()))
 
         key = os.urandom(32)
         folder = self.root / "exchange"
