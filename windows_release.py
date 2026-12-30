@@ -75,7 +75,7 @@ def sign_binary(path, pfx_path, password=None):
     command.append(str(executable))
     env = os.environ.copy()
     env.update({"PYTHONUTF8": "1", "PYTHONHASHSEED": "0"})
-    subprocess.run(command, capture_output=True, timeout=60, check=True, env=env)
+    subprocess.run(command, capture_output=True, timeout=60, check=True, env=env)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args -- argv list, no shell; signtool path resolved from SDK/which, env only adds fixed PYTHONUTF8/PYTHONHASHSEED
     if not _verify_authenticode(executable):
         raise RuntimeError("Authenticode verification failed after signing")
 
