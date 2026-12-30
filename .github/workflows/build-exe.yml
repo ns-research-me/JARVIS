@@ -12,8 +12,6 @@ permissions:
 env:
   PYTHONUTF8: "1"
   PYTHONDONTWRITEBYTECODE: "1"
-  # Reproducible deterministic archive inputs (SLSA L2 target).
-  SOURCE_DATE_EPOCH: "0"
 
 jobs:
   build:
@@ -35,8 +33,14 @@ jobs:
       - name: Run tests
         run: python tests/run_all_tests.py
       - name: Build executable (deterministic inputs)
+        env:
+          # Only for packaging: SOURCE_DATE_EPOCH=0 breaks pip sdist builds
+          # (ZIP timestamps before 1980) if set during dependency install.
+          SOURCE_DATE_EPOCH: "315532800"
         run: python -m PyInstaller --clean --noconfirm jarvis.spec
       - name: Package and check two clean-directory launches (reproducible ZIP)
+        env:
+          SOURCE_DATE_EPOCH: "315532800"
         run: python windows_release.py
       - name: Attest SLSA provenance for reproducible archive (SLSA L2)
         uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2

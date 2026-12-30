@@ -59,13 +59,13 @@ jobs:
           # patched releases would break its declared dependency and possibly the
           # scanner. Risks are accepted only for the isolated, read-only CI scanner;
           # secret-bearing application dependencies remain audited above.
-          python -m pip_audit -r requirements-security.txt --disable-pip `
-            --ignore-vuln CVE-2026-59951 `
-            --ignore-vuln CVE-2026-116685 `
-            --ignore-vuln CVE-2026-116684 `
-            --ignore-vuln CVE-2026-116686 `
-            --ignore-vuln CVE-2026-115563 `
-            --ignore-vuln CVE-2026-132276 `
+          python -m pip_audit -r requirements-security.txt --disable-pip \
+            --ignore-vuln CVE-2026-59951 \
+            --ignore-vuln CVE-2026-116685 \
+            --ignore-vuln CVE-2026-116684 \
+            --ignore-vuln CVE-2026-116686 \
+            --ignore-vuln CVE-2026-115563 \
+            --ignore-vuln CVE-2026-132276 \
             --ignore-vuln CVE-2026-141598
 
   secret-scan:
