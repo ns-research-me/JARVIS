@@ -42,7 +42,14 @@ class Phase4Sidecar:
             if not isinstance(db, (str, Path)) or not str(db).strip():
                 raise ValueError("invalid memory database path")
             if db != ":memory:":
-                db = Path(self.agent.config_path).resolve().parent / Path(db).expanduser()
+                base = Path(self.agent.config_path).resolve().parent
+                relative = Path(str(db)).expanduser()
+                if relative.is_absolute() or relative.drive or ".." in relative.parts or "~" in relative.parts:
+                    raise ValueError("memory database path must stay inside the config directory")
+                resolved = (base / relative).resolve()
+                if not resolved.is_relative_to(base):
+                    raise ValueError("memory database path escapes the config directory")
+                db = resolved
                 db.parent.mkdir(parents=True, exist_ok=True)
             self.store = MemoryConsolidator(db)
         return self.store

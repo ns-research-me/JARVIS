@@ -18,6 +18,7 @@ class Vision(unittest.TestCase):
         with patch.object(engine.api_client, "words", return_value=rows):
             result = engine.extract_all_text(Image.new("RGB", (100, 100)), region=(20, 30, 10, 12))
         self.assertEqual((result["elements"][0]["x"], result["elements"][0]["y"]), (21, 32))
+        self.assertAlmostEqual(result["elements"][0]["confidence"], 93.4)
         self.assertEqual(result["full_text"], "Index")
         self.assertEqual(result["screen_size"], (100, 100))
 

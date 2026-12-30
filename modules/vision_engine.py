@@ -1,5 +1,10 @@
 import time
 from PIL import ImageGrab, Image
+try:
+    from .pillow_guard import harden_imagemath as _harden_imagemath
+    _harden_imagemath()
+except Exception:
+    pass
 import math
 import unicodedata
 from collections import deque
@@ -87,21 +92,31 @@ class VisionEngine:
             dict with ``elements`` (list of {text,x,y,width,height,confidence,type}),
             ``full_text``, and ``screen_size``.
         """
-        threshold = self._default_min_confidence if min_confidence is None else float(min_confidence)
-        if not 0 <= threshold <= 100:
+        try:
+            threshold = self._default_min_confidence if min_confidence is None else float(min_confidence)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("confidence must be between 0 and 100") from exc
+        if not math.isfinite(threshold) or not 0 <= threshold <= 100:
             raise ValueError("confidence must be between 0 and 100")
         if image is None:
             image = self.capture_screenshot(cache=False)
         screen_size = image.size
-        empty = {"elements": [], "full_text": "", "screen_size": screen_size}
+        empty = {"elements": [], "full_text": "", "screen_size": screen_size, "error": "invalid region"}
         offset_x = offset_y = 0
         if region is not None:
-            x, y, width, height = region
+            try:
+                if len(region) != 4:
+                    return empty
+                x, y, width, height = (int(v) for v in region)
+                if width <= 0 or height <= 0:
+                    return empty
+            except (TypeError, ValueError, OverflowError):
+                return empty
             offset_x, offset_y = max(0, x), max(0, y)
             right = min(image.width, x + width)
             bottom = min(image.height, y + height)
             if right <= offset_x or bottom <= offset_y:
-                return empty
+                return {**empty, "error": ""}
             image = image.crop((offset_x, offset_y, right, bottom))
 
         elements = []
@@ -273,9 +288,14 @@ class VisionEngine:
         element_type: Optional[str] = None,
     ) -> Optional[Dict]:
         """Poll until ``target_text`` appears or ``timeout`` elapses."""
+        try:
+            timeout = float(timeout)
+            poll_interval = float(poll_interval)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("invalid wait duration or polling interval") from exc
         if not math.isfinite(timeout) or not math.isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("invalid wait duration or polling interval")
-        deadline = time.monotonic() + float(timeout)
+        deadline = time.monotonic() + timeout
         if not isinstance(target_text, str) or not target_text.strip():
             return None
         while True:
@@ -338,9 +358,14 @@ class VisionEngine:
         if baseline is None:
             baseline = self.capture_screenshot()
 
+        try:
+            timeout = float(timeout)
+            poll_interval = float(poll_interval)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("invalid wait duration or polling interval") from exc
         if not math.isfinite(timeout) or not math.isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("invalid wait duration or polling interval")
-        deadline = time.monotonic() + float(timeout)
+        deadline = time.monotonic() + timeout
         while True:
             if self.has_screen_changed(baseline=baseline, threshold=threshold):
                 return True

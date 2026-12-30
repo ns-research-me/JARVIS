@@ -6,9 +6,13 @@ JARVIS UI - modern desktop shell.
 import ctypes
 import os
 import queue
+import re
+import shutil
 import threading
 import time
 import tkinter as tk
+import uuid
+from pathlib import Path
 from tkinter import filedialog, messagebox
 
 
@@ -38,8 +42,15 @@ class FocusOverlay:
             gwl_exstyle = -20
             ws_ex_layered = 0x00080000
             ws_ex_transparent = 0x00000020
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, gwl_exstyle)
-            ctypes.windll.user32.SetWindowLongW(
+            from ctypes import wintypes
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = wintypes.LONG
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+            user32.SetWindowLongW.restype = wintypes.LONG
+            hwnd = int(hwnd)
+            style = user32.GetWindowLongW(hwnd, gwl_exstyle)
+            user32.SetWindowLongW(
                 hwnd,
                 gwl_exstyle,
                 style | ws_ex_layered | ws_ex_transparent,
@@ -51,11 +62,22 @@ class FocusOverlay:
         if not box:
             self.hide()
             return
-        x = int(box.get("x", 0))
-        y = int(box.get("y", 0))
-        width = max(1, int(box.get("width", 1)))
-        height = max(1, int(box.get("height", 1)))
-        label = str(box.get("label", "") or "").strip()
+        try:
+            sw = max(1, int(self.root.winfo_screenwidth()))
+            sh = max(1, int(self.root.winfo_screenheight()))
+        except Exception:
+            sw, sh = 10000, 10000
+        x = max(0, min(sw - 1, int(box.get("x", 0))))
+        y = max(0, min(sh - 1, int(box.get("y", 0))))
+        width = max(1, min(sw - x, int(box.get("width", 1))))
+        height = max(1, min(sh - y, int(box.get("height", 1))))
+        raw_label = str(box.get("label", "") or "")
+        raw_label = "".join(
+            ch for ch in raw_label
+            if ch not in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+            and (ord(ch) >= 32 and ord(ch) != 127)
+        ).strip()[:160]
+        label = raw_label
         self.canvas.delete("all")
         self.canvas.create_rectangle(x, y, x + width, y + height, outline="#7dd3fc", width=3)
         if label:
@@ -104,6 +126,7 @@ class JARVISUI:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.agent = None
+        self.agent_lock = threading.RLock()
         self.overlay = None
         self.messages = []
         self.attachments = []
@@ -420,9 +443,14 @@ class JARVISUI:
 
     def add_message(self, sender, message, stream=False):
         rendered = str(message or "")
-        if sender in {"You", "Voice"} and self.agent:
+        if self.agent:
             try:
-                rendered = self.agent.sanitize_user_display(rendered)
+                # Strip bidi override controls from every rendered message,
+                # including model/web/phone output, not only user text.
+                if hasattr(self.agent, "sanitize_display_text"):
+                    rendered = self.agent.sanitize_display_text(rendered)
+                if sender in {"You", "Voice"}:
+                    rendered = self.agent.sanitize_user_display(rendered)
             except Exception:
                 pass
         if stream:
@@ -538,8 +566,9 @@ class JARVISUI:
     def apply_live_ui_toggle(self):
         enabled = bool(self.live_ui.get())
         if self.agent:
-            self.agent.set_live_navigation_mode(enabled)
-            self.agent.set_live_navigation_voice(self.speech_on.get())
+            with self.agent_lock:
+                self.agent.set_live_navigation_mode(enabled)
+                self.agent.set_live_navigation_voice(self.speech_on.get())
         state = "Live UI mouse mode is on." if enabled else "Live UI mouse mode is off."
         self.add_message("JARVIS", state, stream=True)
         self.set_status("Ready", self.status_text("Ready"))
@@ -572,19 +601,60 @@ class JARVISUI:
         self.input_entry.delete("1.0", tk.END)
         # Set agent properties safely - if these fail, we still want to try processing the command
         try:
-            self.agent.set_live_navigation_mode(self.live_ui.get())
-            self.agent.set_live_navigation_voice(self.speech_on.get())
+            with self.agent_lock:
+                self.agent.set_live_navigation_mode(self.live_ui.get())
+                self.agent.set_live_navigation_voice(self.speech_on.get())
         except Exception as e:
             self.add_message("Warn", f"Failed to set navigation properties: {e}", stream=True)
         if self.force_search.get():
             command = f"Please use web research for this task.\n{command}"
+        staged_dir = None
         if self.attachments:
-            command += "\nAttachments:\n" + "\n".join(self.attachments)
+            staged_dir, relative_paths = self._stage_attachments(list(self.attachments))
             self.attachments.clear()
+            if relative_paths:
+                command += "\nAttachments:\n" + "\n".join(relative_paths)
         self.add_message("You", command)
         self.start_activity("Working")
-        thread = threading.Thread(target=self.process_background, args=(command,), daemon=True)
+        thread = threading.Thread(
+            target=self.process_background, args=(command, staged_dir), daemon=True
+        )
         thread.start()
+
+    def _stage_attachments(self, files):
+        """Copy chosen files to an opaque workspace so prompts never contain
+        the user's absolute home paths."""
+        run_dir = None
+        relative_paths = []
+        try:
+            if not isinstance(files, list):
+                return None, []
+            base = Path.cwd() / ".jarvis_attachments"
+            base.mkdir(mode=0o700, exist_ok=True)
+            run_dir = base / uuid.uuid4().hex
+            run_dir.mkdir(mode=0o700, exist_ok=False)
+            total = 0
+            for index, raw_path in enumerate(files[:10]):
+                src = Path(str(raw_path))
+                if not src.is_file() or src.is_symlink():
+                    continue
+                size = src.stat().st_size
+                if size > 25 * 1024 * 1024 or total + size > 100 * 1024 * 1024:
+                    continue
+                total += size
+                safe = re.sub(r"[^A-Za-z0-9._-]+", "_", src.name).strip("._")[:80] or "file"
+                dst = run_dir / f"{index}_{safe}"
+                shutil.copy2(src, dst)
+                try:
+                    os.chmod(dst, 0o600)
+                except OSError:
+                    pass
+                relative_paths.append(dst.relative_to(Path.cwd()).as_posix())
+        except Exception:
+            if run_dir is not None:
+                shutil.rmtree(run_dir, ignore_errors=True)
+            return None, []
+        return (str(run_dir) if relative_paths else None), relative_paths
 
     def start_voice_input(self):
         if not self.agent_ready or not self.agent:
@@ -594,8 +664,9 @@ class JARVISUI:
             return
         # Set agent properties safely - if these fail, we still want to try processing the voice input
         try:
-            self.agent.set_live_navigation_mode(self.live_ui.get())
-            self.agent.set_live_navigation_voice(self.speech_on.get())
+            with self.agent_lock:
+                self.agent.set_live_navigation_mode(self.live_ui.get())
+                self.agent.set_live_navigation_voice(self.speech_on.get())
         except Exception as e:
             self.add_message("Warn", f"Failed to set navigation properties: {e}", stream=True)
         self.start_activity("Listening")
@@ -641,7 +712,8 @@ class JARVISUI:
 
     def voice_background(self):
         try:
-            result = self.agent.handle_voice_input(timeout=8)
+            with self.agent_lock:
+                result = self.agent.handle_voice_input(timeout=8)
             self.response_queue.put(result)
         except Exception as exc:
             self.response_queue.put({
@@ -650,9 +722,10 @@ class JARVISUI:
                 "message": f"Voice error: {exc}",
             })
 
-    def process_background(self, command):
+    def process_background(self, command, staged_dir=None):
         try:
-            result = self.agent.process_input(command)
+            with self.agent_lock:
+                result = self.agent.process_input(command)
             self.response_queue.put(result)
         except Exception as exc:
             self.response_queue.put({
@@ -660,6 +733,12 @@ class JARVISUI:
                 "success": False,
                 "message": f"Error: {exc}",
             })
+        finally:
+            if staged_dir:
+                try:
+                    shutil.rmtree(staged_dir, ignore_errors=True)
+                except Exception:
+                    pass
 
     def check_queue(self):
         try:
@@ -741,7 +820,8 @@ class JARVISUI:
 
         if self.speech_on.get() and self.agent:
             try:
-                line = self.agent.get_speech_line(result)
+                with self.agent_lock:
+                    line = self.agent.get_speech_line(result)
             except Exception:
                 line = ""
             if line:
@@ -809,7 +889,8 @@ class JARVISUI:
         if not self.agent:
             return
         try:
-            self.agent.save_memory()
+            with self.agent_lock:
+                self.agent.save_memory()
         except Exception as e:
             self.add_message("Error", f"Memory save failed: {e}", stream=True)
             return
@@ -819,7 +900,8 @@ class JARVISUI:
         if not self.agent:
             return
         try:
-            self.agent.load_memory()
+            with self.agent_lock:
+                self.agent.load_memory()
         except Exception as e:
             self.add_message("Error", f"Memory load failed: {e}", stream=True)
             return
@@ -829,7 +911,8 @@ class JARVISUI:
         if not self.agent:
             return
         try:
-            memory_summary = self.agent._summarize_memory()
+            with self.agent_lock:
+                memory_summary = self.agent._summarize_memory()
         except Exception as e:
             self.add_message("Error", f"Memory summary failed: {e}", stream=True)
             return
@@ -843,6 +926,7 @@ class JARVISUI:
         self.typing_queue.clear()
         self.current_stream = None
         self.typing_active = False
+        self.attachments.clear()
         self.add_message("JARVIS", "Chat cleared. Jarvis is ready.", stream=True)
 
     def on_close(self):
@@ -850,7 +934,12 @@ class JARVISUI:
             if self.overlay:
                 self.overlay.hide()
             if self.agent:
-                self.agent.shutdown()
+                try:
+                    self.agent.cancel()
+                except Exception:
+                    pass
+                with self.agent_lock:
+                    self.agent.shutdown()
         except Exception:
             pass
         self.root.destroy()

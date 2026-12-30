@@ -11,7 +11,7 @@ if errorlevel 1 (
 py -3.12 -m venv .venv-build || exit /b 1
 set "PY=.venv-build\Scripts\python.exe"
 "%PY%" -c "import sys,struct; sys.exit(sys.version_info[:2] != (3,12) or struct.calcsize('P') != 8)" || exit /b 1
-"%PY%" -m pip install -r requirements.txt "pyinstaller>=6.11,<7" || exit /b 1
+"%PY%" -m pip install --require-hashes --no-deps -r requirements.txt || exit /b 1
 "%PY%" -m pip check || exit /b 1
 "%PY%" tests\run_all_tests.py || exit /b 1
 "%PY%" -m PyInstaller --clean --noconfirm jarvis.spec || exit /b 1

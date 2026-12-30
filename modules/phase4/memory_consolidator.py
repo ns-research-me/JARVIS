@@ -371,16 +371,31 @@ class MemoryConsolidator:
         # cluster whose centroid is similar enough; else start a new one.
         centroids: List[frozenset] = []
         members: List[List[int]] = []  # list of indices into episodes
+        # Inverted shingle index avoids comparing every episode against every
+        # centroid (O(n^2) on large stores) while preserving the exact greedy
+        # first-match order: any centroid with Jaccard >= threshold must share
+        # at least one shingle with the incoming signature.
+        shingle_index: Dict[str, List[int]] = {}
         for idx, sig in enumerate(sigs):
+            if sig:
+                candidate_ids = set()
+                for token in sig:
+                    candidate_ids.update(shingle_index.get(token, ()))
+                ordered = sorted(candidate_ids)
+            else:
+                ordered = list(range(len(centroids)))
             placed = False
-            for c_idx, centroid in enumerate(centroids):
-                if jaccard(sig, centroid) >= similarity_threshold:
+            for c_idx in ordered:
+                if jaccard(sig, centroids[c_idx]) >= similarity_threshold:
                     members[c_idx].append(idx)
                     placed = True
                     break
             if not placed:
+                c_idx = len(centroids)
                 centroids.append(sig)
                 members.append([idx])
+                for token in sig:
+                    shingle_index.setdefault(token, []).append(c_idx)
 
         patterns_added = 0
         for c_idx, member_idxs in enumerate(members):

@@ -17,10 +17,12 @@
     "whatsapp": "web"
   },
   "autonomy": {
+    "allowed_file_roots": [],
     "audit_log_backups": 5,
     "audit_log_enabled": true,
     "audit_log_max_bytes": 52428800,
     "audit_log_path": "~/.jarvis/audit.jsonl",
+    "file_op_sandbox": true,
     "kill_switch_enabled": true,
     "kill_switch_file": "~/.jarvis/KILL",
     "kill_switch_hotkey": "ctrl+alt+k",
@@ -58,6 +60,7 @@
   },
   "telephony": {
     "account_sid_env": "TWILIO_ACCOUNT_SID",
+    "allowed_callers": [],
     "auth_token_env": "TWILIO_AUTH_TOKEN",
     "default_to": "",
     "enabled": false,

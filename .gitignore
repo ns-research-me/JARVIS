@@ -31,6 +31,7 @@ audit.jsonl.*
 logs/
 browser-profile/
 .jarvis/
+.jarvis_attachments/
 KILL
 PAUSE
 

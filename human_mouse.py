@@ -86,10 +86,16 @@ from typing import Optional
 
 # Enable Windows DPI Awareness for precise coordinate targeting
 try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)  # Per-Monitor DPI Aware
+    _shcore = ctypes.WinDLL("shcore", use_last_error=True)
+    _shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+    _shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+    _shcore.SetProcessDpiAwareness(2)  # Per-Monitor DPI Aware
 except Exception:
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        _user32 = ctypes.WinDLL("user32", use_last_error=True)
+        _user32.SetProcessDPIAware.argtypes = []
+        _user32.SetProcessDPIAware.restype = ctypes.c_int
+        _user32.SetProcessDPIAware()
     except Exception:
         pass
 
@@ -104,7 +110,7 @@ def _safe_coord(value, hi):
     nearest bound. Keeps int(round(...)) in move_to from ever raising."""
     try:
         f = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     if math.isnan(f):
         return 0.0
@@ -238,8 +244,10 @@ class HumanMouse:
         clicks = max(1, min(10, clicks))
         for i in range(clicks):
             pyautogui.mouseDown(button=button)
-            time.sleep(random.uniform(0.04, 0.09))
-            pyautogui.mouseUp(button=button)
+            try:
+                time.sleep(random.uniform(0.04, 0.09))
+            finally:
+                pyautogui.mouseUp(button=button)
 
             if i < clicks - 1:
                 time.sleep(random.uniform(0.06, 0.12))
@@ -266,10 +274,12 @@ class HumanMouse:
         self.move_to(from_x, from_y)
         time.sleep(0.05)
         pyautogui.mouseDown(button=button)
-        time.sleep(0.05)
-        self.move_to(target_x, target_y, duration=duration or 0.4)
-        time.sleep(0.05)
-        pyautogui.mouseUp(button=button)
+        try:
+            time.sleep(0.05)
+            self.move_to(target_x, target_y, duration=duration or 0.4)
+            time.sleep(0.05)
+        finally:
+            pyautogui.mouseUp(button=button)
 
     def scroll(self, clicks: int, direction: str = 'down'):
         """Scroll with natural steps and correct Windows direction (positive=up, negative=down)."""
@@ -288,10 +298,10 @@ class HumanMouse:
             pyautogui.scroll(per_click)
             time.sleep(random.uniform(0.02, 0.05))
 
-    def type_like_human(self, text: str, wpm: int = 220):
+    def type_like_human(self, text: str, wpm: int = 220, stop_check=None):
         """Accurate typing with human speed variations without intentional typo corruption."""
         if not text:
-            return
+            return True
         text = str(text)  # B77: non-string payloads type their str()
 
         try:
@@ -300,11 +310,14 @@ class HumanMouse:
             wpm = 220
         if not math.isfinite(wpm):
             wpm = 220
+        wpm = max(30.0, min(600.0, wpm))
         chars_per_minute = max(60, wpm * 5)
         base_delay = 60.0 / float(chars_per_minute)
 
         pending_paste = ""
         for char in text:
+            if callable(stop_check) and stop_check():
+                return False
             if not self._char_typeable(char):
                 pending_paste += char
                 continue
@@ -317,8 +330,11 @@ class HumanMouse:
             if char in {' ', '\n', '.', ',', '!', '?'}:
                 delay += random.uniform(0.03, 0.08)
             time.sleep(delay)
+        if callable(stop_check) and stop_check():
+            return False
         if pending_paste:
             self._paste_text(pending_paste)
+        return True
 
     def _char_typeable(self, char: str) -> bool:
         """True iff pyautogui's backend has a key for `char` (B84)."""

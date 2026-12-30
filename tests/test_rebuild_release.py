@@ -135,6 +135,21 @@ class Release(unittest.TestCase):
         with self.assertRaises(ValueError):
             windows_release.package(self.root)
 
+    def test_windows_package_is_reproducible(self):
+        # SLSA-L2: deterministic archive with sorted members and a fixed epoch.
+        for filename in ("config.example.json", ".env.example"):
+            shutil.copyfile(ROOT / filename, self.root / filename)
+        (self.root / "dist").mkdir()
+        (self.root / "dist/JARVIS.exe").write_bytes(b"test fixture only")
+        first = windows_release.package(self.root).read_bytes()
+        second = windows_release.package(self.root).read_bytes()
+        self.assertEqual(first, second)
+        with ZipFile(windows_release.package(self.root)) as package:
+            self.assertEqual(package.namelist(), ['.env.example', 'JARVIS.exe', 'config.example.json'])
+            self.assertEqual(package.namelist(), sorted(package.namelist()))
+            for info in package.infolist():
+                self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
+
 
 class AgentControls(unittest.TestCase):
     @classmethod

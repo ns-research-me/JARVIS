@@ -96,8 +96,8 @@ class Controls(unittest.TestCase):
             approved.mkdir()
             try:
                 (approved / "outside").symlink_to(self.root, target_is_directory=True)
-            except OSError:
-                return
+            except OSError as exc:
+                self.skipTest(f"symlink unavailable: {exc}")
             self.assertFalse(safety_gate._is_under_safe_dir(approved / "outside" / "data"))
 
     def test_gate_and_log(self):

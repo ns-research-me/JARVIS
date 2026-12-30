@@ -133,11 +133,15 @@ def compute_episode_hash(episode: Episode) -> str:
 
 
 def compute_pattern_hash(pattern: Pattern) -> str:
-    """Canonical SHA-256 over intent, centroid_key, sample_verb."""
+    """Canonical SHA-256 over every synchronized pattern field."""
     payload = {
         "centroid_key": str(pattern.centroid_key or ""),
         "intent": str(pattern.intent or ""),
         "sample_verb": str(pattern.sample_verb or ""),
+        "count": int(pattern.count),
+        "member_ep_ids": list(pattern.member_ep_ids),
+        "params_template": pattern.params_template or {},
+        "promoted_at": float(pattern.promoted_at),
     }
     sig = canonical_json(payload)
     return hashlib.sha256(sig.encode("utf-8")).hexdigest()
@@ -229,23 +233,37 @@ def dict_to_pattern(d: Dict[str, Any]) -> Pattern:
             raise ValueError(f"invalid {key}")
     if not d["pattern_id"] or not d["centroid_key"]:
         raise ValueError("missing pattern identity")
-    if not isinstance(d.get("member_ep_ids", []), (list, tuple)) or any(
-        not isinstance(member, str) or not member for member in d.get("member_ep_ids", [])
-    ):
+    members = d.get("member_ep_ids", [])
+    if (not isinstance(members, (list, tuple)) or len(members) > 10000
+            or any(not isinstance(member, str) or not member or len(member) > 256
+                   for member in members)):
         raise ValueError("invalid members")
-    if not isinstance(d.get("params_template", {}), dict):
+    params_template = d.get("params_template", {})
+    if not isinstance(params_template, dict):
         raise ValueError("invalid pattern parameters")
-    if int(d.get("count", 1)) < 1 or not math.isfinite(float(d.get("promoted_at", 0.0))):
-        raise ValueError("invalid pattern statistics")
+    try:
+        if len(canonical_json(params_template).encode("utf-8")) > 1024 * 1024:
+            raise ValueError("pattern parameters too large")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid pattern parameters") from exc
+    raw_count = d.get("count", 1)
+    if type(raw_count) is not int or not 1 <= raw_count <= 10 ** 9:
+        raise ValueError("invalid pattern count")
+    try:
+        promoted_at = float(d.get("promoted_at", 0.0))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid pattern timestamp") from exc
+    if not math.isfinite(promoted_at):
+        raise ValueError("invalid pattern timestamp")
     return Pattern(
         pattern_id=d["pattern_id"],
         intent=d["intent"],
         sample_verb=d["sample_verb"],
         centroid_key=d["centroid_key"],
-        count=int(d.get("count", 1)),
-        member_ep_ids=tuple(d.get("member_ep_ids") or []),
-        params_template=d.get("params_template") or {},
-        promoted_at=float(d.get("promoted_at", 0.0)),
+        count=raw_count,
+        member_ep_ids=tuple(members),
+        params_template=params_template,
+        promoted_at=promoted_at,
     )
 
 
@@ -829,13 +847,28 @@ class MemorySynchronizer:
             logger.debug("Query failed for %s: %s", peer_id, exc)
             return []
 
-        results_data = resp_msg.get("results") or []
+        results_data = resp_msg.get("results")
+        if not isinstance(results_data, list):
+            if results_data is not None:
+                logger.warning("Invalid peer results container from %s", peer_id)
+            return []
         scored_episodes: List[ScoredEpisode] = []
+        max_results = max(100, min(int(top_k), 100) * 4)
 
-        for item in results_data:
+        for item in results_data[:max_results]:
+            if not isinstance(item, dict):
+                continue
             try:
-                ep = dict_to_episode(item.get("episode") or {})
-                score = float(item.get("score", 0.0))
+                episode_data = item.get("episode")
+                if not isinstance(episode_data, dict):
+                    continue
+                ep = dict_to_episode(episode_data)
+                raw_score = item.get("score", 0.0)
+                if isinstance(raw_score, bool):
+                    continue
+                score = float(raw_score)
+                if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+                    continue
                 scored_episodes.append(ScoredEpisode(episode=ep, score=score))
             except Exception as e:
                 logger.warning("Error deserializing scored episode from peer %s: %s", peer_id, e)
@@ -895,7 +928,9 @@ class MemorySynchronizer:
             for t in threads:
                 t.join(timeout=min(peer_timeout + 0.5, threading.TIMEOUT_MAX))
 
-        return _unique_hits(local_results + peer_results, top_k)
+        with self._lock:
+            snapshot = list(peer_results)
+        return _unique_hits(local_results + snapshot, top_k)
 
     # -----------------------------------------------------------------------
     # Message Dispatch Handlers
@@ -947,7 +982,7 @@ class MemorySynchronizer:
         query_str = msg.get("query_str", "")
         try:
             top_k = int(msg.get("top_k", 5))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             top_k = 5
         top_k = max(1, min(top_k, 100))
 

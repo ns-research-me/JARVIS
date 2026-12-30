@@ -9,11 +9,13 @@ import subprocess
 
 class ImageTextClient:
     def __init__(self):
-        self.binary = shutil.which("tesseract")
-        if self.binary is None and os.name == "nt":
+        self.binary = None
+        if os.name == "nt":
             candidate = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tesseract-OCR" / "tesseract.exe"
             if candidate.is_file():
                 self.binary = str(candidate)
+        if self.binary is None:
+            self.binary = shutil.which("tesseract")
 
     def _recognize(self, image, *formats):
         if self.binary is None:

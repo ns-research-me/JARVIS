@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import sqlite3
+import stat
 import sys
 import time
 from pathlib import Path
@@ -36,7 +37,15 @@ def main(argv=None):
         parser.error("--timeout must be a positive number of seconds within the platform limit")
     if args.key.resolve().is_relative_to(args.folder.resolve()) or args.db.resolve().is_relative_to(args.folder.resolve()):
         parser.error("keep the private key and local database outside the exchange folder")
-    node = MeshNode(args.device, args.folder, {args.peer: args.key.read_bytes()})
+    try:
+        key_stat = args.key.lstat()
+        if not stat.S_ISREG(key_stat.st_mode) or args.key.is_symlink() or key_stat.st_size != 32:
+            parser.error("--key must be a regular 32-byte pairing file")
+        key_bytes = args.key.read_bytes()
+    except OSError as exc:
+        parser.error(f"cannot read key file: {exc}")
+    state_dir = args.db.resolve().parent / ".jarvis_phase5_mesh_state"
+    node = MeshNode(args.device, args.folder, {args.peer: key_bytes}, state_dir=state_dir)
     with MemoryConsolidator(args.db) as db, MemorySynchronizer(node, db) as sync:
         node.start()
         try:

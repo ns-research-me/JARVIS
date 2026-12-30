@@ -25,19 +25,85 @@ HIGH_RISK_VERBS = {
     "open_url_with_attachments", "clear_clipboard", "common_installer_flow",
     "install_app", "place_call", "send_email", "make_call", "schedule_task",
     "download_file", "open_file", "extract_archive", "system_setting",
+    "phone_bot", "end_call",
+    # Keyboard/typing/clipboard/click synthesis can drive arbitrary UI and
+    # execute commands (for example Win+R + typed command), so require approval.
+    "type", "type_text", "press_key", "hotkey", "click", "click_at",
+    "double_click", "right_click", "drag_drop", "find_and_click",
+    "get_clipboard", "set_clipboard",
 }
 
 MEDIUM_RISK_VERBS = {
-    "type", "press_key", "click", "scroll", "drag",
-    "open_url", "launch_url",
-    "set_clipboard", "set_wifi", "set_bluetooth", "open_settings",
-    "update_software", "file_op", "move_mouse", "right_click", "double_click",
+    "scroll", "drag", "open_url", "launch_url",
+    "set_wifi", "set_bluetooth", "open_settings", "update_software",
+    "file_op", "move_mouse", "call_status", "open_verification_source",
+    "open_site_support", "maximize_window", "minimize_window",
+    "switch_to_window", "describe_screen",
 }
 
 LOW_RISK_VERBS = {
-    "wait", "read", "scan", "ask", "query", "screenshot",
-    "save_memory", "load_memory", "search_memory", "describe_screen",
+    "wait", "sleep", "wait_for_file", "wait_for_window", "wait_for_user",
+    "common_login", "verify_download", "done", "need_human",
+    "read", "scan", "ask", "query", "screenshot",
+    "save_memory", "load_memory", "search_memory",
 }
+
+# ---- agency taxonomy (Round 7) -------------------------------------------
+# Every tool/action has one agency level. Non-read levels require approval
+# under default settings even when their risk band would otherwise be low.
+AGENCY_LEVELS = ("read", "write", "execute", "communicate", "spend")
+
+AGENCY_MAP = {
+    # read-only inspection / waiting / local UI reads
+    "wait": "read", "sleep": "read", "wait_for_file": "read", "wait_for_window": "read",
+    "wait_for_user": "read", "common_login": "read", "verify_download": "read",
+    "done": "read", "need_human": "read", "read": "read", "scan": "read", "ask": "read",
+    "query": "read", "screenshot": "read", "search_memory": "read", "open_file": "read",
+    "get_clipboard": "read", "move_mouse": "read", "scroll": "read",
+    "open_url": "communicate", "launch_url": "communicate",
+    "open_verification_source": "read", "open_site_support": "read",
+    "call_status": "read", "describe_screen": "read", "maximize_window": "execute",
+    "minimize_window": "execute", "switch_to_window": "execute", "drag": "execute",
+    # local state or persistence changes
+    "delete_file": "write", "delete_folder": "write", "format_drive": "write",
+    "rm_rf": "write", "reg_write": "write", "clear_clipboard": "write",
+    "download_file": "write", "extract_archive": "write", "system_setting": "write",
+    "set_clipboard": "write", "set_wifi": "write", "set_bluetooth": "write",
+    "open_settings": "read", "update_software": "execute", "save_memory": "write",
+    "load_memory": "write", "wget": "write",
+    # local code / process / UI automation
+    "run_shell": "execute", "launch_installer": "execute", "process_control": "execute",
+    "invalid_step": "read", "launch_app": "execute", "shutdown": "execute",
+    "restart": "execute", "kill_process": "execute", "uninstall": "execute",
+    "register_service": "execute", "powershell": "execute", "cmd": "execute",
+    "shell": "execute", "sudo": "execute", "curl_pipe": "execute",
+    "common_installer_flow": "execute", "install_app": "execute",
+    "schedule_task": "execute", "phone_bot": "execute",
+    "type": "execute", "type_text": "execute", "press_key": "execute", "hotkey": "execute",
+    "click": "execute", "click_at": "execute", "double_click": "execute",
+    "right_click": "execute", "drag_drop": "execute", "find_and_click": "execute",
+    # external communication / spending
+    "send_payment": "spend", "transfer_funds": "spend", "place_call": "spend",
+    "make_call": "spend", "end_call": "spend", "send_email": "communicate",
+    "open_url_with_attachments": "communicate",
+}
+
+
+def agency_level(action: str, details: dict | None = None) -> str:
+    """Return the least-privilege agency level for a verb (unknown -> execute)."""
+    verb = (action or "").strip().lower()
+    if verb == "file_op":
+        details = details if isinstance(details, dict) else {}
+        op = str(details.get("operation") or details.get("op") or "").strip().lower()
+        # R10-04: mirror the executor's read-alias normalization so
+        # aliases carry the same agency as read_text.
+        if op in {"read", "read_file", "load", "open"}:
+            op = "read_text"
+        if op in {"list", "exists", "read_text"}:
+            return "read"
+        return "write"
+    return AGENCY_MAP.get(verb, "execute")
+
 
 # Strings that raise the risk of a step we cannot classify purely by verb.
 _DANGEROUS_KEYWORDS = (
@@ -81,25 +147,117 @@ class GateResult:
     highest_risk: str = "low"
     needs_approval_for_step: List[bool] = field(default_factory=list)
     approval_message: str = ""
+    agency_levels: List[str] = field(default_factory=list)
+
+
+_RESOLVED_SAFE_CACHE: dict[tuple[str, ...], tuple[Path, ...]] = {}
+
+
+def _resolved_safe_dirs() -> tuple[Path, ...]:
+    """Resolve SAFE_DIRS once per SAFE_DIRS value (tests may patch it)."""
+    key = tuple(str(root) for root in SAFE_DIRS)
+    cached = _RESOLVED_SAFE_CACHE.get(key)
+    if cached is None:
+        cached = tuple(Path(root).resolve() for root in SAFE_DIRS)
+        if len(_RESOLVED_SAFE_CACHE) >= 32:
+            _RESOLVED_SAFE_CACHE.clear()
+        _RESOLVED_SAFE_CACHE[key] = cached
+    return cached
+
+
+def _path_status(path: str) -> tuple[bool, bool]:
+    """Return (sensitive, under_safe_dir) with one filesystem resolution.
+
+    Resolving the candidate and the roots repeatedly for every alias was
+    several times slower than the pre-hardening gate.  Both checks need the
+    same canonical path, so compute it once.  Errors fail closed:
+    a broken path is treated as sensitive and outside the safe roots.
+    """
+    try:
+        # Match _resolve_path exactly: strip quotes and expand env vars
+        # (~ and %VAR%/$VAR). Inspecting the raw string would let
+        # "%TEMP%\\secret.txt" or quotes hide an out-of-tree target.
+        raw = str(path).strip().strip('"')
+        expanded = os.path.expandvars(os.path.expanduser(raw))
+        sensitive = _sensitive_segments(expanded)
+        resolved_path = Path(expanded).resolve()
+        if not sensitive:
+            resolved_text = str(resolved_path)
+            if resolved_text != expanded and _sensitive_segments(resolved_text):
+                sensitive = True
+        under_safe = any(resolved_path.is_relative_to(root)
+                         for root in _resolved_safe_dirs())
+        return sensitive, under_safe
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return True, False
 
 
 def _is_under_safe_dir(path: str) -> bool:
     if not path:
         return True
     try:
-        candidate = Path(path).expanduser().resolve()
-        return any(candidate.is_relative_to(Path(root).resolve()) for root in SAFE_DIRS)
+        raw = str(path).strip().strip('"')
+        expanded = os.path.expandvars(os.path.expanduser(raw))
+        candidate = Path(expanded).resolve()
+        return any(candidate.is_relative_to(root) for root in _resolved_safe_dirs())
     except (OSError, ValueError, TypeError, RuntimeError):
         return False
 
 
 
+_SENSITIVE_BASENAMES = frozenset({
+    ".env", "config", "config.json", "config.yaml", "config.yml", "credentials",
+    "credentials.json", "secrets.json", ".npmrc", ".pypirc", ".netrc",
+    ".git-credentials", ".gitconfig", "id_rsa", "id_ed25519", "known_hosts",
+    "authorized_keys",
+})
+_SENSITIVE_BASENAME_PREFIXES = (
+    "secret", "credential", "password", "passwd", "token", "apikey", "api_key",
+)
+_SENSITIVE_SUFFIXES = (
+    ".env", ".pem", ".key", ".pfx", ".p12", ".kdbx", ".jks", ".keystore",
+    ".ppk", ".ovpn",
+)
+_SENSITIVE_DIRS = frozenset({".ssh", ".aws", ".gnupg", ".azure"})
+_SENSITIVE_CONFIG_EXTENSIONS = (".json", ".yaml", ".yml", ".ini", ".toml", ".cfg", ".conf")
+
+
+def _sensitive_segments(expanded: str) -> bool:
+    segments = [s for s in expanded.replace("\\", "/").split("/") if s]
+    if not segments:
+        return False
+    base = segments[-1].lower()
+    if any(seg.lower() in _SENSITIVE_DIRS for seg in segments[:-1]):
+        return True
+    if base in _SENSITIVE_BASENAMES or base.startswith(".env."):
+        return True
+    if base.endswith(_SENSITIVE_SUFFIXES):
+        return True
+    if base.startswith("config.") and base.endswith(_SENSITIVE_CONFIG_EXTENSIONS):
+        return True
+    if base.startswith(_SENSITIVE_BASENAME_PREFIXES):
+        return True
+    return False
+
+
+def _is_sensitive_gate_path(path: str) -> bool:
+    # A benign symlink inside a safe folder must not hide a sensitive target
+    # file (for example link -> config.json). Errors fail closed.
+    return _path_status(path)[0]
+
+
 def classify_action(action: str, target: str = "", details: dict | None = None) -> str:
     """Return ``"low"``, ``"medium"`` or ``"high"`` for the given step."""
     verb = (action or "").strip().lower()
-    details = details or {}
+    details = details if isinstance(details, dict) else {}
 
-    if verb == "file_op" and details.get("operation") not in ("list", "exists", "read_text"):
+    operation = str(details.get("operation") or details.get("op") or "").strip().lower()
+    # R10-04: mirror the executor's read-alias normalization (read /
+    # read_file / load / open -> read_text) so read aliases classify like
+    # read_text instead of being bumped to the write-class "high" band.
+    if operation in {"read", "read_file", "load", "open"}:
+        operation = "read_text"
+    if verb == "file_op" and operation not in ("list", "exists", "read_text"):
         return "high"
     if verb in HIGH_RISK_VERBS:
         return "high"
@@ -108,8 +266,9 @@ def classify_action(action: str, target: str = "", details: dict | None = None) 
     elif verb in LOW_RISK_VERBS:
         base = "low"
     else:
-        # Unknown verb - default to medium, then bump below if needed.
-        base = "medium"
+        # Unknown verb: fail closed. New/unrecognised actions require
+        # approval rather than silently running as medium risk.
+        base = "high"
 
     haystack_parts = [verb, target or "", str(details)]
     haystack = " ".join(haystack_parts).lower()
@@ -117,7 +276,37 @@ def classify_action(action: str, target: str = "", details: dict | None = None) 
         # Anything touching a sensitive keyword is treated as high.
         return "high"
 
-    if target and not _is_under_safe_dir(target):
+    # Mirror every target alias accepted by the executor (file_op accepts
+    # path/file/filename, for example). Check ALL supplied aliases rather
+    # than only the first: a harmless "target" must not shadow a hostile
+    # "file"/"filename" that the executor prefers. Deduplicate identical
+    # values so each unique path is resolved only once.
+    target_candidates = []
+    seen = set()
+    raw_candidates = []
+    if target:
+        raw_candidates.append(target)
+    for key in ("path", "target", "file", "filename", "dest", "destination", "dest_path"):
+        candidate = details.get(key)
+        if candidate:
+            raw_candidates.append(candidate)
+    for candidate in raw_candidates:
+        text = str(candidate)
+        if text not in seen:
+            seen.add(text)
+            target_candidates.append(text)
+
+    read_file_op = verb == "file_op" and operation in ("list", "exists", "read_text")
+    outside = False
+    for candidate in target_candidates:
+        sensitive, under_safe = _path_status(candidate)
+        if read_file_op and sensitive:
+            # Reading config/.env/key files inside a "safe" folder is still
+            # credential-sensitive; require approval instead of treating as medium.
+            return "high"
+        if not under_safe:
+            outside = True
+    if outside:
         if base == "low":
             return "medium"
         if base == "medium":
@@ -141,8 +330,16 @@ def needs_approval(
     allow_session_cache: Mapping[str, bool] | None = None,
     verb: str = "",
 ) -> bool:
-    """Return ``True`` iff the UI should pause for human approval."""
-    if risk_level != "high":
+    """Return ``True`` iff the UI should pause for human approval.
+
+    Medium-risk actions (safe-directory reads, URL opens, mouse/window
+    navigation, call-status/support lookups) can still be triggered by
+    prompt-injected content, so with approvals enabled they require the
+    same confirmation as high-risk actions.  ``require_approval_enabled``
+    remains the explicit full-autonomy opt-out.
+    """
+    agency = agency_level(verb) if verb else "read"
+    if risk_level not in ("medium", "high") and agency == "read":
         return False
     if not require_approval_enabled:
         return False
@@ -160,7 +357,11 @@ def audit_action(action):
 
 
 def build_approval_prompt(step: dict | None, risk_level: str) -> str:
-    return "High-risk plan blocked. Complete this step manually. No approval is pending."
+    level = "Medium-risk" if risk_level == "medium" else "High-risk"
+    return (
+        f"{level} action requires approval. Complete this step manually or "
+        "approve it before execution."
+    )
 
 
 def gate_plan(
@@ -189,12 +390,18 @@ def gate_plan(
         if not isinstance(step, dict) or not isinstance(step.get("action"), str):
             step = {"action": "invalid_step"}
         action = step["action"].strip() or "invalid_step"
-        details = step.get("params") or step.get("details") or {}
+        details = {k: v for k, v in step.items()
+                   if k not in ("action", "params", "parameters", "details")}
+        for key in ("details", "parameters", "params"):
+            value = step.get(key)
+            if isinstance(value, dict):
+                details.update(value)
         target = step.get("target", "")
         if isinstance(details, dict):
             target = target or details.get("path") or details.get("target") or ""
         risk = classify_action(action, target=str(target), details=details)
         result.risk_levels.append(risk)
+        result.agency_levels.append(agency_level(action, details))
         needs = needs_approval(
             risk,
             require_approval_enabled=require_approval_enabled,
@@ -220,7 +427,10 @@ def gate_plan(
                 pass
 
     if pending_highs:
-        result.approval_message = build_approval_prompt(pending_highs[0], "high")
+        first_risk = result.risk_levels[
+            result.needs_approval_for_step.index(True)
+        ]
+        result.approval_message = build_approval_prompt(pending_highs[0], first_risk)
     return result
 
 
@@ -244,4 +454,6 @@ __all__ = [
     "MEDIUM_RISK_VERBS",
     "LOW_RISK_VERBS",
     "SAFE_DIRS",
+    "AGENCY_LEVELS",
+    "agency_level",
 ]

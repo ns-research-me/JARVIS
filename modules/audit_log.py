@@ -34,6 +34,52 @@ class NullAuditLog:
         return None
 
 
+def _harden_permissions(path: str) -> None:
+    """Best-effort owner-only permissions for audit artefacts."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    if os.name == "nt":
+        try:
+            import subprocess
+            user = os.environ.get("USERNAME") or ""
+            if not user:
+                return
+            system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+            icacls = os.path.join(system_root, "System32", "icacls.exe")
+            # list argv, System32 icacls, USERNAME only in grant arg
+            subprocess.run(
+                [icacls, path, "/inheritance:r", "/grant:r", f"{user}:F"],  # nosemgrep
+                capture_output=True, timeout=5, check=False,
+            )
+        except Exception:
+            pass
+
+
+def _open_regular(path: str, flags: int, mode: int = 0o600) -> int:
+    """Open a non-symlink regular file with private permissions."""
+    existed = os.path.exists(path)
+    try:
+        if os.path.islink(path):
+            raise OSError(f"refusing symlink: {path}")
+    except OSError:
+        raise
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, mode)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"audit path must be a regular file: {path}")
+        if not existed:
+            _harden_permissions(path)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def _replace_with_retry(src: str, dst: Optional[str]) -> None:
     """Rename/remove, tolerating transient Windows sharing violations.
 
@@ -79,20 +125,26 @@ class FileAuditLog:
             raise ValueError("FileAuditLog requires a non-empty path")
         self._path = os.path.abspath(path)
         self._max_bytes = max(int(max_bytes), 1024)
-        self._backups = max(int(backups), 0)
+        self._backups = max(0, min(int(backups), 100))
         self._lock = threading.Lock()
         if os.path.isdir(self._path):
             raise IsADirectoryError(self._path)
-        os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
+        os.makedirs(os.path.dirname(self._path) or ".", mode=0o700, exist_ok=True)
         self.enabled = True
 
     # -- internal helpers ----------------------------------------------------
 
     @contextmanager
+    def _lock_file(self):
+        fd = _open_regular(self._path + ".lock", os.O_RDWR | os.O_CREAT | os.O_APPEND)
+        with os.fdopen(fd, "a+b") as lock:
+            yield lock
+
+    @contextmanager
     def _writer(self):
         # Lock a stable name. Locking the data file itself would allow the
         # next writer to keep appending to a renamed backup after rotation.
-        with self._lock, open(self._path + ".lock", "a+b") as lock:
+        with self._lock, self._lock_file() as lock:
             if os.name == "nt":
                 import msvcrt
                 # LK_LOCK gives up after ~10s and raises, which would drop
@@ -125,7 +177,8 @@ class FileAuditLog:
         """Preserve a torn record separately before appending another JSON line."""
         if size == 0:
             return 0
-        with open(self._path, "r+b") as stream:
+        fd = _open_regular(self._path, os.O_RDWR)
+        with os.fdopen(fd, "r+b") as stream:
             stream.seek(size - 1)
             if stream.read(1) == b"\n":
                 return size  # intact; no fsync needed on the hot path
@@ -164,10 +217,10 @@ class FileAuditLog:
 
     def _maybe_rotate(self) -> None:
         try:
-            current = os.stat(self._path)
+            current = os.lstat(self._path)
         except FileNotFoundError:
             return
-        if not stat.S_ISREG(current.st_mode):
+        if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
             raise OSError("Audit path must be a regular file")
         if self._finish_interrupted_line(current.st_size) < self._max_bytes:
             return
@@ -187,7 +240,8 @@ class FileAuditLog:
                 self._maybe_rotate()
                 # Binary append: text mode would translate \n to \r\n on
                 # Windows, inflating sizes and confusing torn-line recovery.
-                with open(self._path, "ab") as out:
+                out_fd = _open_regular(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+                with os.fdopen(out_fd, "ab") as out:
                     out.write(line.encode("utf-8", errors="replace") + b"\n")
                     out.flush()
                     os.fsync(out.fileno())

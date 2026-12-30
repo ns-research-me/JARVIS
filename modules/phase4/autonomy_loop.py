@@ -18,6 +18,8 @@ class TimerQueue:
         if not one_shot and period <= 0:
             raise ValueError("invalid_period")
         with self._lock:
+            if trigger_id not in self._items and len(self._items) >= 1000:
+                raise ValueError("too_many_triggers")
             self._items[trigger_id] = (name, slots, deadline, 0 if one_shot else period)
 
     def due_items(self):

@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
+from contextlib import contextmanager
 
 
 class SettingsError(ValueError):
@@ -15,7 +17,7 @@ _LOCK = threading.RLock()
 _SECTIONS = ("ai_engine web_search telephony execution ocr browser live_navigation "
              "whatsapp task_runner autonomy app_prefs calibration").split()
 _FLAGS = {
-    "autonomy": ("require_approval", "kill_switch_enabled", "audit_log_enabled"),
+    "autonomy": ("require_approval", "kill_switch_enabled", "audit_log_enabled", "file_op_sandbox"),
     "execution": ("auto_elevate", "remember_recoveries"),
     "ocr": ("use_cloud",),
     "browser": ("use_playwright",),
@@ -42,10 +44,18 @@ def validate(data):
             value = controls[key]
             if not isinstance(value, str) or not value.strip() or "\0" in value:
                 raise SettingsError(f"Invalid autonomy.{key} in config.json.")
+    if "allowed_file_roots" in controls:
+        roots = controls["allowed_file_roots"]
+        if (not isinstance(roots, list) or len(roots) > 50
+                or any(not isinstance(item, str) or not item.strip() or "\0" in item
+                       for item in roots)):
+            raise SettingsError("Invalid autonomy.allowed_file_roots in config.json.")
     for key in ("audit_log_max_bytes", "audit_log_backups"):
         if key in controls:
             value = controls[key]
-            if type(value) is not int or value < (1 if key == "audit_log_max_bytes" else 0):
+            limit = 100 if key == "audit_log_backups" else 1
+            if (type(value) is not int or value < (1 if key == "audit_log_max_bytes" else 0)
+                    or (key == "audit_log_backups" and value > limit)):
                 raise SettingsError(f"Invalid autonomy.{key} in config.json.")
     return data
 
@@ -75,31 +85,77 @@ def read_settings(path):
     return validate(data), hashlib.sha256(raw).digest()
 
 
+@contextmanager
+def _interprocess_lock(lock_path):
+    """Serialize read-compare-replace across JARVIS processes."""
+    lock_path = Path(lock_path)
+    if os.path.islink(lock_path):
+        raise SettingsError("Settings lock path must not be a symlink.")
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        os.chmod(lock_path, 0o600)
+    except OSError:
+        pass
+    with os.fdopen(fd, "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            deadline = time.monotonic() + 10
+            while True:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise SettingsError("Could not lock config.json for saving.")
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def save_settings(path, data, revision=None, *, create=False):
-    """Stage on the same volume. A concurrent first launch cannot overwrite a config."""
+    """Stage on the same volume under a cross-process lock (atomic CAS)."""
     path = Path(path)
     raw = (json.dumps(validate(data), indent=2, ensure_ascii=False, allow_nan=False)
            + "\n").encode("utf-8")
     with _LOCK:
         temp = None
         try:
-            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".config-",
-                                             suffix=".part", delete=False) as stream:
-                temp = Path(stream.name)
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if create:
-                # Hard link is exclusive, including when a dangling symlink already exists.
-                if os.name == "nt":
-                    os.rename(temp, path)  # Windows refuses an existing destination
+            lock_key = hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()
+            lock_path = Path(tempfile.gettempdir()) / f"jarvis-settings-{lock_key}.lock"
+            with _interprocess_lock(lock_path):
+                with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".config-",
+                                                 suffix=".part", delete=False) as stream:
+                    temp = Path(stream.name)
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if create:
+                    # Hard link is exclusive, including when a dangling symlink exists.
+                    if os.name == "nt":
+                        os.rename(temp, path)  # Windows refuses an existing destination
+                    else:
+                        os.link(temp, path)
                 else:
-                    os.link(temp, path)
-            else:
-                if read_settings(path)[1] != revision:
-                    raise SettingsError("config.json changed outside JARVIS. Restart to reload it.")
-                os.replace(temp, path)
-            return hashlib.sha256(raw).digest()
+                    if read_settings(path)[1] != revision:
+                        raise SettingsError("config.json changed outside JARVIS. Restart to reload it.")
+                    os.replace(temp, path)
+                return hashlib.sha256(raw).digest()
+        except SettingsError:
+            raise
         except OSError as exc:
             raise SettingsError("Cannot save config.json. Check folder permissions and free space.") from exc
         finally:
