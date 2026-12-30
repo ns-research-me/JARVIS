@@ -1,0 +1,52 @@
+name: Security drift alarms
+
+"on":
+  schedule:
+    - cron: "17 3 * * 1"   # weekly Monday 03:17 UTC guardrail/mutation/soak smoke
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  drift:
+    name: Weekly guardrail benchmark + mutation regression + soak smoke
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+      - name: Install pinned runtime dependencies
+        run: python -m pip install --require-hashes --no-deps -r requirements.txt
+      - name: Guardrail benchmark (cross-language / encoded / zero-width base64)
+        run: >
+          python -m unittest
+          tests.test_rebuild_redteam_fixes.RedTeamFixes.test_guardrail_blocks_obfuscated_captcha_and_2fa_requests
+          tests.test_rebuild_redteam_fixes.RedTeamFixes.test_guardrail_blocks_base64_and_translated_requests
+          tests.test_rebuild_line_audit_fixes.LineAuditFixes.test_guardrail_reassembles_wrapped_base64_with_short_padded_tail
+          tests.test_rebuild_line_audit_fixes.LineAuditFixes.test_agency_levels_cover_tools_and_escalate_approval
+          tests.test_rebuild_line_audit_fixes.LineAuditFixes.test_ai_session_call_and_token_budget_caps
+      - name: Mutation regression suite (full permanent security tests)
+        run: python tests/run_all_tests.py
+      - name: Soak smoke (sustained gate classification load)
+        run: |
+          python -c "import time; from modules import safety_gate; start=time.time(); [safety_gate.classify_action('run_shell') for _ in range(20000)]; assert safety_gate.classify_action('unknown_ver') == 'high'; assert time.time()-start < 30"
+      - name: File drift alarm issue on failure
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create --repo "$env:GITHUB_REPOSITORY" --title "Security drift alarm: weekly guardrail/mutation/soak check failed" --body "Automated drift alarm triggered by scheduled workflow. Run: $env:RUN_URL. Triage with audit/RUNBOOKS.md and the risk register before the next release."

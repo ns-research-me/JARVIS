@@ -1,0 +1,97 @@
+name: Security
+
+"on":
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  security-tests:
+    name: Tests + security regression suite
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+      - name: Install pinned runtime dependencies
+        run: python -m pip install --require-hashes --no-deps -r requirements.txt
+      - name: Run full test suite (includes security regression tests)
+        run: python tests/run_all_tests.py
+
+  sast-and-dependencies:
+    name: Bandit + Semgrep + pip-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install hash-locked security tools
+        run: python -m pip install --require-hashes --no-deps -r requirements-security.txt
+      - name: Bandit (fail on HIGH severity)
+        run: python -m bandit -r . -lll -x ./tests -q
+      - name: Semgrep Python rules
+        run: semgrep scan --config p/python --metrics off --disable-version-check --error --exclude tests .
+      - name: Semgrep security-audit rules
+        run: semgrep scan --config p/security-audit --metrics off --disable-version-check --error --exclude tests .
+      - name: Dependency audit (accepted with runtime mitigations, see SECURITY.md)
+        run: |
+          python -m pip_audit -r requirements.txt --disable-pip --ignore-vuln CVE-2026-137940
+          # Semgrep currently pins mcp==1.29.0 and wcmatch~=8.3 exactly; upgrading to
+          # patched releases would break its declared dependency and possibly the
+          # scanner. Risks are accepted only for the isolated, read-only CI scanner;
+          # secret-bearing application dependencies remain audited above.
+          python -m pip_audit -r requirements-security.txt --disable-pip `
+            --ignore-vuln CVE-2026-59951 `
+            --ignore-vuln CVE-2026-116685 `
+            --ignore-vuln CVE-2026-116684 `
+            --ignore-vuln CVE-2026-116686 `
+            --ignore-vuln CVE-2026-115563 `
+            --ignore-vuln CVE-2026-132276 `
+            --ignore-vuln CVE-2026-141598
+
+  secret-scan:
+    name: Gitleaks history + tree scan
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install pinned gitleaks binary (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "gitleaks_8.30.1_windows_x64.zip"
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip" -OutFile $zip
+          $expected = "d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e"
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "gitleaks checksum mismatch: $actual" }
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "gitleaks") -Force
+      - name: Scan all git history and working tree
+        shell: pwsh
+        run: |
+          $gl = Join-Path $env:RUNNER_TEMP "gitleaks\gitleaks.exe"
+          & $gl git --no-banner --redact --log-opts="--all" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $gl dir --no-banner --redact .
+          exit $LASTEXITCODE
